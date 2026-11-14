@@ -36,6 +36,12 @@ local CONVAR = FindMetaTable( "ConVar" )
 ---@class Vehicle
 local VEHICLE = FindMetaTable( "Vehicle" )
 
+---@class CSEnt
+local CSENT = FindMetaTable( "CSEnt" )
+
+---@diagnostic disable-next-line: cast-type-mismatch
+---@cast CSENT CSEnt | nil
+
 -- by https://github.com/Astralcircle
 do
 
@@ -88,8 +94,13 @@ do
         [ ENTITY ] = true,
         [ PLAYER ] = true,
         [ WEAPON ] = true,
-        [ NPC ] = true
+        [ NPC ] = true,
+        [ VEHICLE ] = true
     }
+
+    if CSENT ~= nil then
+        entity_metas[ CSENT ] = true
+    end
 
     ---@param value any
     ---@return boolean
@@ -633,6 +644,11 @@ do
 
         setmetatable( entity_to_index, {
             __index = function( self, entity )
+                if CLIENT and debug_getmetatable( entity ) == CSENT then
+                    self[ entity ] = -1 -- i hate this, but i have no choice here
+                    return -1
+                end
+
                 local index = 0
 
                 if ENTITY_IsValid( entity ) then
@@ -738,16 +754,20 @@ do
 
         setmetatable( player_to_steamid, {
             __index = function( self, pl )
-                local value
+                if ENTITY_IsValid( pl ) then
+                    local value
 
-                if pl:IsBot() then
-                    value = "STEAM_0:0:" .. player_to_uid[ pl ] -- fake steamid for bots
-                else
-                    value = PLAYER_SteamID( pl )
+                    if pl:IsBot() then
+                        value = "STEAM_0:0:" .. player_to_uid[ pl ] -- fake steamid for bots
+                    else
+                        value = PLAYER_SteamID( pl )
+                    end
+
+                    self[ pl ] = value
+                    return value
                 end
 
-                self[ pl ] = value
-                return value
+                return "STEAM_ID_PENDING"
             end,
             __mode = "k"
         } )
@@ -769,7 +789,7 @@ do
             __index = function( self, pl )
                 local value
 
-                if PLAYER_IsBot( pl ) then
+                if pl:IsBot() then
                     value = "765" .. ((player_to_uid[ pl ] * 2) + 61197960265728) -- fake steamid for bots
                 else
                     value = PLAYER_SteamID64( pl )
@@ -823,12 +843,6 @@ do
 
     end
 
-    local function invalidateInternalEntityCache( entity )
-        _G.InvalidateInternalEntityCache( entity:IsPlayer() )
-    end
-
-    hook_Add( "OnEntityCreated", "glua.Patches - Entity & player cache", invalidateInternalEntityCache, PRE_HOOK )
-
     ---@type Entity[]
     local cleanup_queue = { [ 0 ] = 0 }
 
@@ -862,8 +876,6 @@ do
     end, PRE_HOOK )
 
     hook_Add( "EntityRemoved", "glua.Patches - Entity & player cache", function( entity )
-        invalidateInternalEntityCache( entity )
-
         local queue_size = cleanup_queue[ 0 ] + 1
         cleanup_queue[ queue_size ] = entity
         cleanup_queue[ 0 ] = queue_size
@@ -880,10 +892,7 @@ do
     local distance = 4096 * 8
 
     local trace = {}
-
-    setmetatable( trace, {
-        __mode = "v"
-    } )
+    setmetatable( trace, { __mode = "v" } )
 
     function util.GetPlayerTrace( pl, dir )
         local start = pl:EyePos()
