@@ -667,12 +667,16 @@ do
         end
 
         cleanup_queue = { [ 0 ] = 0 }
+
+        ---@diagnostic disable-next-line: redundant-parameter
     end, PRE_HOOK )
 
     hook_Add( "EntityRemoved", "glua.Patches - Entity & player cache", function( entity )
         local queue_size = cleanup_queue[ 0 ] + 1
         cleanup_queue[ queue_size ] = entity
         cleanup_queue[ 0 ] = queue_size
+
+        ---@diagnostic disable-next-line: redundant-parameter
     end, PRE_HOOK )
 
 end
@@ -907,5 +911,54 @@ if SERVER then
         end, PRE_HOOK )
 
     end
+
+end
+
+do
+
+    local PLAYER_GetShootPos = PLAYER.GetShootPos
+    local Vector = Vector
+
+    ---@type table<Player, Vector>
+    local shoot_positions = {}
+
+    function PLAYER:GetShootPos()
+        local shoot_position = shoot_positions[ self ]
+        if shoot_position == nil then
+            return PLAYER_GetShootPos( self )
+        end
+
+        return Vector( shoot_position )
+    end
+
+    hook.Add( "EntityFireBullets", "glua.Patches - Shoot Position Fix", function( pl, bullet )
+        if not pl:IsPlayer() then return end
+
+        local shoot_position = shoot_positions[ pl ]
+        if shoot_position == nil then return end
+
+        local source = bullet.Src
+        if source == nil then
+            bullet.Src = shoot_position
+            return true
+        end
+
+        if source == PLAYER_GetShootPos( pl ) then
+            source:Set( shoot_position )
+        end
+
+        ---@diagnostic disable-next-line: redundant-parameter
+    end, PRE_HOOK )
+
+    hook.Add( "SetupMove", "glua.Patches - Shoot Position Fix", function( pl )
+        local shoot_position = shoot_positions[ pl ]
+        if shoot_position == nil then
+            shoot_positions[ pl ] = PLAYER_GetShootPos( pl )
+        else
+            shoot_position:Set( PLAYER_GetShootPos( pl ) )
+        end
+
+        ---@diagnostic disable-next-line: redundant-parameter
+    end, PRE_HOOK )
 
 end
