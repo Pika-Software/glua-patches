@@ -80,6 +80,7 @@ do
 
         ---@return number
         function system.BatteryPower()
+            ---@diagnostic disable-next-line: return-type-mismatch
             return battery_power
         end
 
