@@ -19,7 +19,6 @@ local math_min, math_max = math.min, math.max
 
 local pairs = pairs
 local CurTime = CurTime
-local tonumber = tonumber
 
 MENU = MENU_DLL == true
 CLIENT = CLIENT == true and not MENU
@@ -101,9 +100,7 @@ do
         end
 
         timer.Create( "glua.Patches - system.HasFocus", 0.05, 0, function()
-            if system_HasFocus() == has_focus then return end
-
-            has_focus = not has_focus
+            has_focus = system_HasFocus()
         end )
 
     end
@@ -261,92 +258,81 @@ end
 
 do
 
+    local tonumber = tonumber
+    local string_byte = string.byte
     local string_match = string.match
+    local string_format = string.format
 
-    ---@param str string
+    local size = 0
+    local to64, from64 = {}, {}
+
+    ---@param steamid string
+    ---@param id64 string
+    local function remember( steamid, id64 )
+        if size == 1024 then
+            to64, from64 = {}, {}
+            size = 0
+        end
+
+        to64[ steamid ], from64[ id64 ] = id64, steamid
+        size = size + 1
+    end
+
+    -- Public individual SteamIDs have a fixed high word. Split its contribution
+    -- into decimal chunks before adding the low word to preserve every bit.
+    local base = 0x01100001 * 4294967296
+    local upper = math_floor( base / 1e9 )
+    local remainder = base - (upper * 1e9)
+
+    ---@param steamid string
     ---@return string
-    function util.SteamIDTo64( str )
-        local x, y, z = string_match( str, "STEAM_([0-5]):([01]):(%d+)" )
-        return x == nil and "0" or ("765" .. ((tonumber( z, 10 ) * 2) + 61197960265728) + (y == "1" and 1 or 0))
+    function util.SteamIDTo64( steamid )
+        local cached = to64[ steamid ]
+        if cached then
+            return cached
+        end
+
+        local universe, parity, digits, stop = string_match( steamid, "^STEAM_([0-5]):([01]):(%d+)()" )
+        local account = tonumber( digits )
+
+        if account and account <= 2147483647 then
+            local sum = remainder + (account * 2) + tonumber( parity )
+
+            local carry = math_floor( sum / 1e9 )
+            local id64 = string_format( "%d%09d", upper + carry, sum - (carry * 1e9) )
+
+            -- Aliases, leading zeroes and trailing text must never become reverse results.
+            if universe == "0" and stop == (#steamid + 1) and (#digits == 1 or string_byte( digits, 1, 1 ) ~= 0x30 --[[ 0 ]]) then
+                remember( steamid, id64 )
+            end
+
+            return id64
+        end
+
+        return "0"
     end
 
-end
-
-do
-
-    local string_sub = string.sub
-
-    ---@param str string
+    ---@param id64 string
     ---@return string
-    function util.SteamIDFrom64( str )
-        local account_id = math_max( 0, (tonumber( string_sub( str, 4 ), 10 ) or 0) - 61197960265728 )
-        return "STEAM_0:" .. (account_id % 2 == 0 and "0" or "1") .. ":" .. math_floor( account_id * 0.5 )
-    end
-
-end
-
-do
-
-    local debug_setmetatable = debug.setmetatable
-
-    do
-
-        local object = 0
-
-        local metatable = debug_getmetatable( object ) or {}
-        debug_setmetatable( object, metatable )
-
-        ---@param value any
-        ---@return boolean
-        function isnumber( value )
-            return debug_getmetatable( value ) == metatable
+    function util.SteamIDFrom64( id64 )
+        local cached = from64[ id64 ]
+        if cached then
+            return cached
         end
 
-    end
+        -- Only the last 12 decimal digits vary across the 32-bit account range.
+        local suffix = string_match( id64, "^76561(%d+)" )
+        if suffix and #suffix == 12 then
+            local account = tonumber( suffix ) - 197960265728
+            if account >= 0 and account <= 4294967295 then
+                local steamid = string_format( "STEAM_0:%d:%d", account % 2, math_floor( account / 2 ) )
+                if #id64 == 17 then remember( steamid, id64 ) end
 
-    do
-
-        local object = ""
-
-        local metatable = debug_getmetatable( object ) or {}
-        debug_setmetatable( object, metatable )
-
-        ---@param value any
-        ---@return boolean
-        function isstring( value )
-            return debug_getmetatable( value ) == metatable
+                return steamid
+            end
         end
 
-    end
-
-    do
-
-        local object = true
-
-        local metatable = debug_getmetatable( object ) or {}
-        debug_setmetatable( object, metatable )
-
-        ---@param value any
-        ---@return boolean
-        function isbool( value )
-            return debug_getmetatable( value ) == metatable
-        end
-
-    end
-
-    do
-
-        local object = function() end
-
-        local metatable = debug_getmetatable( object ) or {}
-        debug_setmetatable( object, metatable )
-
-        ---@param value any
-        ---@return boolean
-        function isfunction( value )
-            return debug_getmetatable( value ) == metatable
-        end
-
+        return "STEAM_0:0:0"
     end
 
 end

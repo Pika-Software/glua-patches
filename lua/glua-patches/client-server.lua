@@ -1,7 +1,7 @@
 ---@diagnostic disable: duplicate-set-field
 
-local gameevent_Listen = (gameevent ~= nil and isfunction( gameevent.Listen )) and gameevent.Listen
 local debug_getmetatable = debug.getmetatable or getmetatable
+local gameevent_Listen = gameevent and gameevent.Listen
 local hook_Add, hook_Remove = hook.Add, hook.Remove
 
 local FindMetaTable = FindMetaTable
@@ -121,6 +121,7 @@ do
 
     ---@return string
     function engine.ActiveGamemode()
+        ---@diagnostic disable-next-line: return-type-mismatch
         return gamemode_name
     end
 
@@ -164,6 +165,7 @@ do
 
     ---@return number
     function game.MaxPlayers()
+        ---@diagnostic disable-next-line: return-type-mismatch
         return maxplayers
     end
 
@@ -339,15 +341,15 @@ if CLIENT then
                 ---@diagnostic disable-next-line: redundant-parameter
             end, PRE_HOOK_RETURN )
 
-            _G.cvars.AddChangeCallback( "cl_drawhud", chat_Close, "glua.Patches - cl_drawhud chat fix" )
+            cvars.AddChangeCallback( "cl_drawhud", chat_Close, "glua.Patches - cl_drawhud chat fix" )
         end
 
     end
 
-    -- OnConVarChanged for replicated cvars
+    -- server_cvar only reports changes announced with FCVAR_NOTIFY.
     if gameevent_Listen ~= nil then
 
-        local CONVAR_GetDefault = CONVAR.GetDefault
+        local CONVAR_GetString = CONVAR.GetString
         gameevent_Listen( "server_cvar" )
 
         local old_values = {}
@@ -360,13 +362,12 @@ if CLIENT then
                 local convar = GetConVar( name )
                 if not convar then return end
 
-                old = CONVAR_GetDefault( convar )
-                old_values[ name ] = old
-            else
-                old_values[ name ] = new
+                old = CONVAR_GetString( convar )
             end
 
-            _G.cvars.OnConVarChanged( name, old, new )
+            old_values[ name ] = new
+            cvars.OnConVarChanged( name, old, new )
+
             ---@diagnostic disable-next-line: redundant-parameter
         end, PRE_HOOK )
 
@@ -395,6 +396,7 @@ do
             map_name = game_GetMap()
         end
 
+        ---@diagnostic disable-next-line: return-type-mismatch
         return map_name
     end
 
@@ -461,6 +463,28 @@ do
         return entity_to_index[ self ]
     end
 
+    ---@type table<Entity, boolean>
+    local entity_is_world = {}
+
+    do
+
+        local ENTITY_IsWorld = ENTITY.IsWorld
+
+        setmetatable( entity_is_world, {
+            __index = function( self, entity )
+                local is_world = ENTITY_IsWorld( entity )
+                self[ entity ] = is_world
+                return is_world
+            end,
+            __mode = "k"
+        } )
+
+    end
+
+    function ENTITY:IsWorld()
+        return entity_is_world[ self ]
+    end
+
     ---@type table<Entity, string>
     local entity_to_class = {}
 
@@ -470,7 +494,7 @@ do
 
         setmetatable( entity_to_class, {
             __index = function( self, entity )
-                if ENTITY_IsValid( entity ) then
+                if ENTITY_IsValid( entity ) or entity_is_world[ entity ] then
                     local class = ENTITY_GetClass( entity )
                     self[ entity ] = class
                     return class
@@ -555,6 +579,9 @@ do
                         value = "STEAM_0:0:" .. player_to_uid[ pl ] -- fake steamid for bots
                     else
                         value = PLAYER_SteamID( pl )
+                        if value == "STEAM_ID_PENDING" or value == "STEAM_ID_LAN" or value == "" then
+                            return value
+                        end
                     end
 
                     self[ pl ] = value
@@ -578,19 +605,25 @@ do
     do
 
         local PLAYER_SteamID64 = PLAYER.SteamID64
+        local util_SteamIDTo64 = util.SteamIDTo64
 
         setmetatable( player_to_steamid64, {
             __index = function( self, pl )
-                local value
+                if ENTITY_IsValid( pl ) then
+                    local value
 
-                if pl:IsBot() then
-                    value = "765" .. ((player_to_uid[ pl ] * 2) + 61197960265728) -- fake steamid for bots
-                else
-                    value = PLAYER_SteamID64( pl )
+                    if pl:IsBot() then
+                        value = util_SteamIDTo64( player_to_steamid[ pl ] ) -- fake steamid for bots
+                    else
+                        value = PLAYER_SteamID64( pl )
+                        if value == "0" or value == "" then return value end
+                    end
+
+                    self[ pl ] = value
+                    return value
                 end
 
-                self[ pl ] = value
-                return value
+                return "0"
             end,
             __mode = "k"
         } )
@@ -619,14 +652,10 @@ do
 
         setmetatable( player_to_nick, nicknames_metatable )
 
-        if CLIENT then
-
-            timer.Create( "glua.Patches - Player name re-cache", 3, 0, function()
-                player_to_nick = {}
-                setmetatable( player_to_nick, nicknames_metatable )
-            end )
-
-        end
+        timer.Create( "glua.Patches - Player name re-cache", 3, 0, function()
+            player_to_nick = {}
+            setmetatable( player_to_nick, nicknames_metatable )
+        end )
 
         local function get_name( pl )
             return player_to_nick[ pl ]
@@ -649,19 +678,18 @@ do
             ---@diagnostic disable-next-line: assign-type-mismatch
             local entity = cleanup_queue[ i ]
             if entity ~= nil then
-                entity_to_class[ entity ] = nil
                 entity_to_index[ entity ] = nil
+                entity_is_world[ entity ] = nil
+                entity_to_class[ entity ] = nil
 
-                if entity:IsPlayer() then
-                    player_to_nick[ entity ] = nil
-                    player_to_uid[ entity ] = nil
+                -- A removed player may already be NULL by the time the queue runs.
+                player_to_uid[ entity ] = nil
+                player_to_steamid[ entity ] = nil
+                player_to_steamid64[ entity ] = nil
+                player_to_nick[ entity ] = nil
 
-                    player_to_steamid[ entity ] = nil
-                    player_to_steamid64[ entity ] = nil
-
-                    if CLIENT then
-                        player_is_bot[ entity ] = nil
-                    end
+                if CLIENT then
+                    player_is_bot[ entity ] = nil
                 end
             end
         end
@@ -916,49 +944,51 @@ end
 
 do
 
+    local GetPredictionPlayer = GetPredictionPlayer
     local PLAYER_GetShootPos = PLAYER.GetShootPos
     local Vector = Vector
 
-    ---@type table<Player, Vector>
-    local shoot_positions = {}
+    ---@type table<Player, { origin: Vector, command: integer }>
+    local snapshots = setmetatable( {}, { __mode = "k" } )
 
-    function PLAYER:GetShootPos()
-        local shoot_position = shoot_positions[ self ]
-        if shoot_position == nil then
-            return PLAYER_GetShootPos( self )
+    hook_Add( "SetupMove", "glua.Patches - Shoot Position Fix", function( pl, _, cmd )
+        local snapshot = snapshots[ pl ]
+        if snapshot == nil then
+            snapshot = {}
+            snapshots[ pl ] = snapshot
         end
 
-        return Vector( shoot_position )
-    end
+        snapshot.origin = PLAYER_GetShootPos( pl )
+        snapshot.command = cmd:CommandNumber()
 
-    hook.Add( "EntityFireBullets", "glua.Patches - Shoot Position Fix", function( pl, bullet )
-        if not pl:IsPlayer() then return end
+        ---@diagnostic disable-next-line: redundant-parameter
+    end, PRE_HOOK )
 
-        local shoot_position = shoot_positions[ pl ]
-        if shoot_position == nil then return end
+    hook_Add( "EntityRemoved", "glua.Patches - Shoot Position Fix", function( entity )
+        snapshots[ entity ] = nil
+
+        ---@diagnostic disable-next-line: redundant-parameter
+    end, PRE_HOOK )
+
+    ---@param results boolean[]
+    ---@param pl Player
+    ---@param bullet Bullet
+    ---@return boolean | nil
+    ---@diagnostic disable-next-line: redundant-parameter
+    hook_Add( "EntityFireBullets", "glua.Patches - Shoot Position Fix", function( results, pl, bullet )
+        local snapshot = snapshots[ pl ]
+        if snapshot == nil or results[ 1 ] == false or GetPredictionPlayer() ~= pl then return end
+
+        local cmd = pl:GetCurrentCommand()
+        if cmd == nil or cmd:CommandNumber() ~= snapshot.command then return end
 
         local source = bullet.Src
-        if source == nil then
-            bullet.Src = shoot_position
-            return true
-        end
+        if source == nil or source == snapshot.origin or source ~= PLAYER_GetShootPos( pl ) then return end
 
-        if source == PLAYER_GetShootPos( pl ) then
-            source:Set( shoot_position )
-        end
+        bullet.Src = Vector( snapshot.origin )
+        return true
 
         ---@diagnostic disable-next-line: redundant-parameter
-    end, PRE_HOOK )
-
-    hook.Add( "SetupMove", "glua.Patches - Shoot Position Fix", function( pl )
-        local shoot_position = shoot_positions[ pl ]
-        if shoot_position == nil then
-            shoot_positions[ pl ] = PLAYER_GetShootPos( pl )
-        else
-            shoot_position:Set( PLAYER_GetShootPos( pl ) )
-        end
-
-        ---@diagnostic disable-next-line: redundant-parameter
-    end, PRE_HOOK )
+    end, POST_HOOK_RETURN )
 
 end

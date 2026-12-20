@@ -1,11 +1,5 @@
-include( "glua-patches/globals.lua" )
-
-if SERVER then
-    AddCSLuaFile( "glua-patches/globals.lua" )
-end
-
 local math_floor = math.floor
-local math_clamp = math.Clamp
+local math_min, math_max = math.min, math.max
 
 local string_gsub = string.gsub
 local table_concat = table.concat
@@ -25,9 +19,21 @@ local pcall = pcall
 local xpcall = xpcall
 local select = select
 local tostring = tostring
+local rawequal = rawequal
 local ErrorNoHalt = ErrorNoHalt
 local ErrorNoHaltWithStack = ErrorNoHaltWithStack
 local CompileString = CompileString or loadstring
+
+-- Menu Lua only exposes RunString, which discards the chunk's return values.
+if not CompileString then
+    CompileString = function( code, name )
+        local previous = _G.__glua_patches_hook_factory
+        RunString( "function __glua_patches_hook_factory( ... )\n" .. code .. "\nend", name )
+        local factory = _G.__glua_patches_hook_factory
+        _G.__glua_patches_hook_factory = previous
+        return factory
+    end
+end
 
 local function traceback_handler( err )
     return debug_traceback( err, 2 )
@@ -209,7 +215,7 @@ local priority2ulx = {
 ---@return integer?
 local function list_find( list, identifier )
     for i = 1, list[ 0 ], 1 do
-        if list[ i ][ 3 ] == identifier then
+        if rawequal( list[ i ][ 3 ], identifier ) then
             return i
         end
     end
@@ -278,9 +284,6 @@ local post_lists = {}
 ---@type table<string, boolean>
 local event_exists = {}
 
----@type table?
-local table_cache
-
 --[[
 
     `hook.Call` implementation.
@@ -289,41 +292,39 @@ local table_cache
     the whole hook loop in the interpreter. So the body is generated once per argument count
     with named parameters, and `call` dispatches on `select( "#", ... )`. The exact argument
     count is preserved, so `select( "#", ... )` inside hooks behaves as usual.
-    Versions are compiled lazily (on the first call with that argument count) by `fixed_calls.__index`.
+    Each cache compiles a dispatcher on first use of an argument count.
     Calls with more than `MAX_FIXED_ARGS` arguments use the vararg version.
 
     `$ARGS` is replaced with the parameter list prefixed by ", " (or nothing for zero arguments).
 
 --]]
 
-local call_template = [==[
-local event_exists, normal_lists, post_return_lists, post_lists, xpcall, traceback_handler, report_error = ...
-
-return function( event_name, tbl$ARGS )
-    if event_exists[ event_name ] == nil then
-        -- like stock, `false` also means "no gamemode table"
-        if not tbl then return end
-
-        local fn = tbl[ event_name ]
-        if fn == nil then return end
-
-        local ok, a, b, c, d, e, f = xpcall( fn, traceback_handler, tbl$ARGS )
-        if ok then
-            return a, b, c, d, e, f
-        end
-
-        report_error( event_name, "GAMEMODE", a )
-        return
+local function gamemode_result( event_name, ok, ... )
+    if ok then
+        return ...
     end
 
-    local a, b, c, d, e, f
+    report_error( event_name, "GAMEMODE", ... )
+end
 
-    -- identifier of the hook whose values are returned, the gamemode table if it was the gamemode, `nil` if nothing returned
-    local hook_name
+local function post_values( values, hook_name, a, b, c, d, e, f )
+    if values == nil then
+        return { [ 0 ] = hook_name, a, b, c, d, e, f }
+    end
 
-    local list = normal_lists[ event_name ]
-    if list ~= nil then
-        for index = list[ 0 ], 1, -1 do
+    values[ 0 ] = hook_name
+    values[ 1 ], values[ 2 ], values[ 3 ], values[ 4 ], values[ 5 ], values[ 6 ] = a, b, c, d, e, f
+
+    return values
+end
+
+-- Sharing one call site across many different functions can cause repeated
+-- LuaJIT trace aborts. Unroll eight calls per iteration to reduce that pressure.
+local CALLS_PER_ITERATION = 8
+
+
+local normal_calls = string.rep( [==[
+        do
             local entry = list[ index ]
             local ok, n_a, n_b, n_c, n_d, n_e, n_f = xpcall( entry[ 1 ], traceback_handler$ARGS )
             if not ok then
@@ -334,32 +335,63 @@ return function( event_name, tbl$ARGS )
                 break
             end
         end
+
+        index = index - 1
+        if index == 0 then break end
+]==], CALLS_PER_ITERATION )
+
+local call_template = [==[
+local event_exists, normal_lists, post_return_lists, post_lists, xpcall, traceback_handler, report_error, gamemode_result, post_values = ...
+
+return function( event_name, tbl$ARGS )
+    if event_exists[ event_name ] == nil then
+        -- like stock, `false` also means "no gamemode table"
+        if not tbl then return end
+
+        local fn = tbl[ event_name ]
+        if fn == nil then return end
+        return gamemode_result( event_name, xpcall( fn, traceback_handler, tbl$ARGS ) )
     end
+
+    local a, b, c, d, e, f
+
+    -- identifier of the hook whose values are returned, the gamemode table if it was the gamemode, `nil` if nothing returned
+    local hook_name
+
+    local list = normal_lists[ event_name ]
+    if list ~= nil then
+        local index = list[ 0 ]
+        while index > 0 do
+$NORMAL_CALLS
+        end
+    end
+
+    local gamemode_ok, returned_values
 
     if hook_name == nil and tbl then
         local fn = tbl[ event_name ]
         if fn ~= nil then
-            local ok, n_a, n_b, n_c, n_d, n_e, n_f = xpcall( fn, traceback_handler, tbl$ARGS )
-            if ok then
-                a, b, c, d, e, f = n_a, n_b, n_c, n_d, n_e, n_f
+            if not post_return_lists[ event_name ] and not post_lists[ event_name ] then
+                return gamemode_result( event_name, xpcall( fn, traceback_handler, tbl$ARGS ) )
+            end
 
-                if n_a ~= nil then
-                    hook_name = tbl
-                end
-            else
-                report_error( event_name, "GAMEMODE", n_a )
+            -- A successful gamemode call fills six slots even when the first value is nil.
+            gamemode_ok, a, b, c, d, e, f = xpcall( fn, traceback_handler, tbl$ARGS )
+            if not gamemode_ok then
+                report_error( event_name, "GAMEMODE", a )
+                a = nil
+            elseif a ~= nil then
+                hook_name = tbl
             end
         end
     end
 
-    -- allocated per call: a shared table would leak values between events and nested calls
-    local returned_values
-
     list = post_return_lists[ event_name ]
-    if list ~= nil then
-        returned_values = { hook_name, a, b, c, d, e, f }
 
+    if list ~= nil then
         for index = list[ 0 ], 1, -1 do
+            -- A post hook may edit its input. Pass each one the actual result.
+            returned_values = post_values( returned_values, hook_name, a, b, c, d, e, f )
             local entry = list[ index ]
             local ok, n_a, n_b, n_c, n_d, n_e, n_f = xpcall( entry[ 1 ], traceback_handler, returned_values$ARGS )
             if not ok then
@@ -368,19 +400,13 @@ return function( event_name, tbl$ARGS )
                 a, b, c, d, e, f = n_a, n_b, n_c, n_d, n_e, n_f
                 hook_name = entry[ 3 ]
             end
-
-            -- sync every iteration, a hook may have modified the table
-            returned_values[ 1 ], returned_values[ 2 ], returned_values[ 3 ], returned_values[ 4 ],
-            returned_values[ 5 ], returned_values[ 6 ], returned_values[ 7 ] = hook_name, a, b, c, d, e, f
         end
     end
 
     list = post_lists[ event_name ]
-    if list ~= nil then
-        if returned_values == nil then
-            returned_values = { hook_name, a, b, c, d, e, f }
-        end
 
+    if list ~= nil then
+        returned_values = post_values( returned_values, hook_name, a, b, c, d, e, f )
         for index = list[ 0 ], 1, -1 do
             local entry = list[ index ]
             local ok, err = xpcall( entry[ 1 ], traceback_handler, returned_values$ARGS )
@@ -390,12 +416,15 @@ return function( event_name, tbl$ARGS )
         end
     end
 
+    if hook_name == nil and not gamemode_ok then return end
     return a, b, c, d, e, f
 end
 ]==]
 
+call_template = string_gsub( call_template, "%$NORMAL_CALLS", normal_calls )
+
 -- Each parameter takes a local slot and a stack slot; LuaJIT allows 200 locals / 250 slots per function.
--- The current template compiles up to 114 parameters, keep a margin for future template changes.
+-- Leave a margin for the locals and temporary slots used by the template.
 local MAX_FIXED_ARGS = 100
 
 ---@param args string
@@ -410,14 +439,14 @@ local function compile_call( args, chunk_name )
     end
 
     ---@cast factory function
-    return factory( event_exists, normal_lists, post_return_lists, post_lists, xpcall, traceback_handler, report_error )
+    return factory( event_exists, normal_lists, post_return_lists, post_lists, xpcall, traceback_handler, report_error, gamemode_result, post_values )
 end
 
 -- Compiled eagerly: `call` isn't installed as `hook.Call` yet, so anything `CompileString` triggers can't reach it.
 local vararg_call = compile_call( ", ...", "includes/modules/hook.lua (call/...)" )
 
 --- `CompileString` can itself run hooks (engine / binary modules), which would re-enter
---- `fixed_calls.__index` for the same argument count and recurse until stack overflow.
+--- either cache's `__index` and recurse until stack overflow.
 local compiling = false
 
 ---@param count integer
@@ -438,11 +467,7 @@ local function compile_fixed_call( count )
     return compile_call( args, "includes/modules/hook.lua (call/" .. count .. ")" )
 end
 
---- Argument count -> `call` implementation, compiled on first use and cached.
----@type table<integer, function>
-local fixed_calls = {}
-
-setmetatable( fixed_calls, {
+local call_cache_mt = {
     __index = function( self, count )
         if count > MAX_FIXED_ARGS then
             self[ count ] = vararg_call
@@ -467,10 +492,20 @@ setmetatable( fixed_calls, {
         self[ count ] = fn
         return fn
     end
-} )
+}
+
+-- Keep LuaJIT traces for a single pass separate from those that loop over the list.
+local fixed_calls = setmetatable( {}, call_cache_mt )
+local large_calls = setmetatable( {}, call_cache_mt )
 
 local function call( event_name, tbl, ... )
-    return fixed_calls[ select( "#", ... ) ]( event_name, tbl, ... )
+    local list = normal_lists[ event_name ]
+    local calls = fixed_calls
+    if list ~= nil and list[ 0 ] > CALLS_PER_ITERATION then
+        calls = large_calls
+    end
+
+    return calls[ select( "#", ... ) ]( event_name, tbl, ... )
 end
 
 module( "hook", package.seeall )
@@ -484,12 +519,11 @@ local function fill_hooks( hooks, list )
     end
 end
 
---- Returns a cached table; it is rebuilt whenever hooks change.
---- Modifying the returned table does not affect registered hooks.
+local table_cache
+
+--- Treat this cached snapshot as read-only. Use Add and Remove to change registration.
 function GetTable()
-    if table_cache ~= nil then
-        return table_cache
-    end
+    if table_cache ~= nil then return table_cache end
 
     local output = {}
 
@@ -584,10 +618,10 @@ local function add( event_name, identifier, fn, priority )
     if isnumber( priority ) then
         ---@cast priority number
         if priority ~= priority then
-            -- NaN, math.Clamp would turn it into -2
+            -- NaN is not a valid priority
             hook_priority = NORMAL_HOOK
         else
-            hook_priority = ulx2priorities[ math_clamp( math_floor( priority ), -2, 2 ) ] or NORMAL_HOOK
+            hook_priority = ulx2priorities[ math_min( math_max( math_floor( priority ), -2 ), 2 ) ] or NORMAL_HOOK
         end
 
         if hook_priority == POST_HOOK then

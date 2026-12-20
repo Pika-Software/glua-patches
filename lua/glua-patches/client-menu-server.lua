@@ -3,18 +3,13 @@
 ---@class ConVar
 local Variable = FindMetaTable( "ConVar" )
 
-local debug_getmetatable = debug.getmetatable or getmetatable
-local setmetatable = setmetatable
 local tonumber = tonumber
-local CurTime = CurTime
+local setmetatable = setmetatable
+local debug_getmetatable = debug.getmetatable or getmetatable
 
 local math = math
 local math_random = math.random
 local math_min, math_max = math.min, math.max
-
-local bit = bit
-local bit_bnot = bit.bnot
-local bit_band = bit.band
 
 do
 
@@ -43,8 +38,12 @@ end
 do
 
     local engine = engine
-    local engine_GetGames = engine.GetGames
-    local engine_GetAddons = engine.GetAddons
+
+    local engine_GetGames = glua_patches.GetGames or engine.GetGames
+    glua_patches.GetGames = engine_GetGames
+
+    local engine_GetAddons = glua_patches.GetAddons or engine.GetAddons
+    glua_patches.GetAddons = engine_GetAddons
 
     local addons, games = engine_GetAddons(), engine_GetGames()
     local addon_count, game_count = #addons, #games
@@ -192,28 +191,21 @@ if CLIENT then
     -- No more fake attacks
     do
 
-        local last_no_focus_time = 0
+        local bit_band = bit.band
+        local SysTime = SysTime
+
+        local keep_buttons = bit.bnot( bit.bor( IN_ATTACK, IN_ATTACK2 ) )
+        local block_until = 0
 
         hook.Add( "CreateMove", "glua.Patches - No more fake attacks", function( cmd )
-            local curtime = CurTime()
-
-            if (curtime - last_no_focus_time) < 0.25 then
-                local in_keys = cmd:GetButtons()
-
-                if bit_band( in_keys, 1 ) ~= 0 then
-                    in_keys = bit_band( in_keys, bit_bnot( 1 ) )
-                end
-
-                if bit_band( in_keys, 2048 ) ~= 0 then
-                    in_keys = bit_band( in_keys, bit_bnot( 2048 ) )
-                end
-
-                cmd:SetButtons( in_keys )
+            local now = SysTime()
+            if not system_HasFocus() then
+                block_until = now + 0.25
+            elseif now >= block_until then
+                return
             end
 
-            if system_HasFocus() then return end
-
-            last_no_focus_time = curtime
+            cmd:SetButtons( bit_band( cmd:GetButtons(), keep_buttons ) )
 
             ---@diagnostic disable-next-line: redundant-parameter
         end, PRE_HOOK )

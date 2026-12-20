@@ -291,26 +291,14 @@ do
 
     local tonumber = tonumber
 
-    do
-
+    function PANEL:GWEN_SetMin( min )
         ---@diagnostic disable-next-line: undefined-field
-        local PANEL_SetMin = PANEL.SetMin
-
-        function PANEL:GWEN_SetMin( min )
-            return PANEL_SetMin( self, tonumber( min, 10 ) )
-        end
-
+        return self:SetMin( tonumber( min ) )
     end
 
-    do
-
+    function PANEL:GWEN_SetMax( max )
         ---@diagnostic disable-next-line: undefined-field
-        local PANEL_SetMax = PANEL.SetMax
-
-        function PANEL:GWEN_SetMax( max )
-            return PANEL_SetMax( self, tonumber( max, 10 ) )
-        end
-
+        return self:SetMax( tonumber( max ) )
     end
 
 end

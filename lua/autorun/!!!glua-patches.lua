@@ -16,7 +16,7 @@ if CLIENT or SERVER then
     include( "glua-patches/client-server.lua" )
 end
 
-MsgC( SERVER and Color( 50, 100, 250 ) or Color( 250, 100, 50 ), string.format( "[gLua Patches v%s] ", glua_patches.Version ), _G.color_white, table.Random( {
+MsgC( SERVER and Color( 50, 100, 250 ) or Color( 250, 100, 50 ), string.format( "[gLua Patches v%s] ", glua_patches.Version ), color_white, table.Random( {
     "Patched!",
     "Here For You ♪",
     "Increasing performance!",
@@ -31,3 +31,7 @@ MsgC( SERVER and Color( 50, 100, 250 ) or Color( 250, 100, 50 ), string.format( 
     "I'll be moving' on, humdadadada ♪",
     "Step into the light ♪"
 } ) .. "\n" )
+
+if not PRE_HOOK or not PRE_HOOK_RETURN or not POST_HOOK_RETURN then
+    return ErrorNoHalt( "[gLua Patches] Hook priorities are missing. Check for another addon overriding includes/modules/hook.lua. Some patches may not work.\n" )
+end
